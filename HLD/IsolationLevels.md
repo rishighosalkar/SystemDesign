@@ -196,6 +196,25 @@ COMMIT;
 
 ## The Four SQL Standard Isolation Levels
 
+### Lock-based (SQL Server default, no row versioning)
+
+it uses shared (S) and exclusive (X) locks. There are also update (U) locks and, for Serializable, key-range locks.
+
+```
+| Level | Read locks | Write locks | Prevents |
+|---|---|---|---|
+| Read Committed | S lock, released as soon as the row is read | X, held to end of transaction | Dirty reads |
+| Repeatable Read | S lock on every row read, held until commit/rollback | X, held to end of transaction | + Non-repeatable reads |
+| Serializable | S locks plus key-range locks (RangeS-S etc.), held until commit/rollback | X plus range locks (RangeX-X, RangeI-N for inserts) | + Phantom reads |
+```
+Repeatable Read locks only the rows you actually read. Nobody can update or delete them until you finish. But another transaction can still insert a new row matching your WHERE clause, so a second SELECT ... WHERE Amount > 100 can return an extra row (a phantom).
+
+Serializable locks the range of the index you scanned, including the gaps between keys. A concurrent insert into that range blocks. Without a suitable index on the predicate, the range can effectively become the whole table, which is why Serializable can hurt concurrency badly.
+
+Is the data read once and reused?
+
+No. In lock-based engines there is no cached copy. Every query hits the table again. You get the same values because the held locks stop anyone from changing them in between. Locks give you repeatability, not a snapshot.
+
 ### 1. Read Uncommitted (Lowest)
 
 Transactions can see **uncommitted changes** from other transactions. Essentially no isolation.
@@ -406,6 +425,46 @@ Transaction T1 starts at timestamp t=100
 ─────────────────────────────────────────────────────────
 ```
 
+### Deadlock problem in Repeatable Read
+
+#### Why Deadlocks Happen Under Repeatable Read
+Under Repeatable Read, SQL Server holds shared locks until the end of the transaction.
+This means:
+1. Transaction A reads a row → gets S-lock
+2. Transaction B reads the same row → gets S-lock
+3. A tries to update → needs X-lock → must convert S → X
+4. B tries to update → also needs X-lock
+
+Both wait for the other to release its S-lock → deadlock
+
+#### SQL Server’s response:
+1. SQL Server detects the circular wait.
+2. SQL Server chooses a victim.
+3. One transaction is killed with a deadlock error.
+
+#### A way to resolve the deadlock by using update lock explicitly
+An update lock (U-lock) in SQL Server is a special lock used during updates to prevent two transactions from reading the same row and then both trying to convert their shared locks into exclusive locks—an action that would cause a deadlock under Repeatable Read. It solves this by ensuring only one transaction can hold a U-lock on a row at a time, serializing updates and preventing the shared‑to‑exclusive conversion conflict. 
+
+What an Update Lock Is
+Update (U) locks are a hybrid between shared (S) and exclusive (X) locks.
+They are compatible with shared locks but not compatible with other update locks.
+When a transaction decides to update a row, SQL Server first takes a U-lock, then later converts it to an X-lock when performing the actual update. 
+
+This two-step process avoids a classic deadlock pattern where two transactions both read a row (S-lock), then both try to convert to X-lock and block each other.
+
+Repeatable Read does not automatically use update locks. It uses shared locks that are held until the end of the transaction. SQL Server only uses update locks when a statement explicitly requests them (e.g., WITH (UPDLOCK)) or when performing an update. If two Repeatable Read transactions block each other, SQL Server detects the deadlock and kills one transaction.
+
+#### When you should use update locks
+Use WITH (UPDLOCK) when:
+You read rows that you will later update, and
+You want to prevent deadlocks under Repeatable Read or Serializable.
+```
+SELECT * 
+FROM Accounts WITH (UPDLOCK)
+WHERE Id = 5;
+```
+
+#### Phantom read problem still exist
 ```
 Phantom Read Example (still possible per SQL standard):
 
